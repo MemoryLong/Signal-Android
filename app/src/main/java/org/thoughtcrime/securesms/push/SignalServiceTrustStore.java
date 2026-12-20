@@ -2,8 +2,9 @@ package org.thoughtcrime.securesms.push;
 
 import android.content.Context;
 
-import org.thoughtcrime.securesms.R;
 import org.signal.network.config.TrustStore;
+import org.thoughtcrime.securesms.BuildConfig;
+import org.thoughtcrime.securesms.R;
 
 import java.io.InputStream;
 
@@ -23,5 +24,10 @@ public class SignalServiceTrustStore implements TrustStore {
   @Override
   public String getKeyStorePassword() {
     return "whisper";
+  }
+
+  @Override
+  public boolean useSystemTrustStore() {
+    return BuildConfig.USE_SELF_HOSTED_SERVER;
   }
 }

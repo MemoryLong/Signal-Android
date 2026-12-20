@@ -9,6 +9,7 @@ import com.google.android.gms.tasks.Tasks;
 import com.google.firebase.FirebaseApp;
 import com.google.firebase.messaging.FirebaseMessaging;
 
+import org.signal.core.util.PlayServicesUtil;
 import org.signal.core.util.logging.Log;
 
 import java.util.Optional;
@@ -27,6 +28,11 @@ public final class FcmUtil {
 
     // Must be called manually if running outside of main process
     FirebaseApp.initializeApp(context);
+
+    if (PlayServicesUtil.getPlayServicesStatus(context) == PlayServicesUtil.PlayServicesStatus.MISSING) {
+      Log.i(TAG, "Google Play services is missing; skipping FCM token retrieval.");
+      return Optional.empty();
+    }
 
     try {
       token = Tasks.await(FirebaseMessaging.getInstance().getToken());

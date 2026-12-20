@@ -66,13 +66,7 @@ public class BlacklistingTrustManager implements X509TrustManager {
   )));
 
   public static BlacklistingTrustManager createFor(TrustManager[] trustManagers) {
-    for (TrustManager trustManager : trustManagers) {
-      if (trustManager instanceof X509TrustManager) {
-        return new BlacklistingTrustManager((X509TrustManager) trustManager);
-      }
-    }
-
-    throw new AssertionError("No X509 Trust Managers!");
+    return new BlacklistingTrustManager(findX509TrustManager(trustManagers));
   }
 
   /**
@@ -80,10 +74,7 @@ public class BlacklistingTrustManager implements X509TrustManager {
    */
   public static BlacklistingTrustManager createForDefaultTrustStore() {
     try {
-      TrustManagerFactory trustManagerFactory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-      trustManagerFactory.init((KeyStore) null);
-
-      return BlacklistingTrustManager.createFor(trustManagerFactory.getTrustManagers());
+      return new BlacklistingTrustManager(loadSystemX509TrustManager());
     } catch (KeyStoreException | NoSuchAlgorithmException e) {
       throw new AssertionError(e);
     }
@@ -99,9 +90,71 @@ public class BlacklistingTrustManager implements X509TrustManager {
       TrustManagerFactory trustManagerFactory = TrustManagerFactory.getInstance("X509");
       trustManagerFactory.init(keyStore);
 
-      return new TrustManager[] { BlacklistingTrustManager.createFor(trustManagerFactory.getTrustManagers()) };
+      X509TrustManager bundledTrustManager = findX509TrustManager(trustManagerFactory.getTrustManagers());
+
+      if (!trustStore.useSystemTrustStore()) {
+        return new TrustManager[] { new BlacklistingTrustManager(bundledTrustManager) };
+      }
+
+      X509TrustManager systemTrustManager = loadSystemX509TrustManager();
+
+      // Try the system store first: public CA chains succeed immediately, while the local root
+      // falls back to the bundled store.
+      return new TrustManager[] { new BlacklistingTrustManager(new CompositeX509TrustManager(systemTrustManager, bundledTrustManager)) };
     } catch (KeyStoreException | CertificateException | IOException | NoSuchAlgorithmException e) {
       throw new AssertionError(e);
+    }
+  }
+
+  private static X509TrustManager loadSystemX509TrustManager() throws KeyStoreException, NoSuchAlgorithmException {
+    TrustManagerFactory trustManagerFactory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+    trustManagerFactory.init((KeyStore) null);
+    return findX509TrustManager(trustManagerFactory.getTrustManagers());
+  }
+
+  private static X509TrustManager findX509TrustManager(TrustManager[] trustManagers) {
+    for (TrustManager trustManager : trustManagers) {
+      if (trustManager instanceof X509TrustManager) {
+        return (X509TrustManager) trustManager;
+      }
+    }
+
+    throw new AssertionError("No X509 Trust Managers!");
+  }
+
+  private static final class CompositeX509TrustManager implements X509TrustManager {
+    private final X509TrustManager primary;
+    private final X509TrustManager fallback;
+
+    CompositeX509TrustManager(X509TrustManager primary, X509TrustManager fallback) {
+      this.primary = primary;
+      this.fallback = fallback;
+    }
+
+    @Override
+    public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+      try {
+        primary.checkClientTrusted(chain, authType);
+      } catch (CertificateException e) {
+        fallback.checkClientTrusted(chain, authType);
+      }
+    }
+
+    @Override
+    public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+      try {
+        primary.checkServerTrusted(chain, authType);
+      } catch (CertificateException e) {
+        fallback.checkServerTrusted(chain, authType);
+      }
+    }
+
+    @Override
+    public X509Certificate[] getAcceptedIssuers() {
+      List<X509Certificate> issuers = new LinkedList<>();
+      Collections.addAll(issuers, primary.getAcceptedIssuers());
+      Collections.addAll(issuers, fallback.getAcceptedIssuers());
+      return issuers.toArray(new X509Certificate[0]);
     }
   }
 

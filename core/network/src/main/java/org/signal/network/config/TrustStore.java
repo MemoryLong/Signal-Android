@@ -15,5 +15,13 @@ import java.io.InputStream;
 public interface TrustStore {
   public InputStream getKeyStoreInputStream();
   public String getKeyStorePassword();
+
+  /**
+   * When true, TLS verification also trusts the platform's system CA store in addition to the
+   * bundled BKS key store. Kept false by default so production builds only trust Signal's store.
+   */
+  default boolean useSystemTrustStore() {
+    return false;
+  }
 }
 

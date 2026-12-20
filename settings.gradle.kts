@@ -10,6 +10,13 @@ fun optionalBuildCacheValue(envKey: String, localKey: String): String? {
     ?: localProps.getProperty(localKey)?.takeIf { it.isNotBlank() }
 }
 
+// Local test override: staging builds resolve the in-project patched libsignal AAR. Production
+// variants keep using the original artifact from the standard repositories.
+val localPatchedLibsignalDir = file("tools/local-signal-test/patched-m2")
+val useLocalPatchedLibsignal =
+  gradle.startParameter.taskNames.any { it.contains("PlayStaging", ignoreCase = true) } &&
+    file("$localPatchedLibsignalDir/org/signal/libsignal-android/0.109.2/libsignal-android-0.109.2.aar").isFile
+
 val remoteBuildCacheUrl: String? = optionalBuildCacheValue("SIGNAL_BUILD_CACHE_URL", "signal.build.cache.url")
 val remoteBuildCacheUser: String? = optionalBuildCacheValue("SIGNAL_BUILD_CACHE_USER", "signal.build.cache.user")
 val remoteBuildCachePassword: String? = optionalBuildCacheValue("SIGNAL_BUILD_CACHE_PASSWORD", "signal.build.cache.password")
@@ -40,6 +47,15 @@ pluginManagement {
 dependencyResolutionManagement {
   repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
   repositories {
+    if (useLocalPatchedLibsignal) {
+      maven {
+        name = "LocalPatchedLibsignal"
+        url = localPatchedLibsignalDir.toURI()
+        content {
+          includeModule("org.signal", "libsignal-android")
+        }
+      }
+    }
     google()
     mavenCentral()
     mavenLocal()
