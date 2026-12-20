@@ -16,7 +16,7 @@ Signal 服务端架构与协议/能力缺口见 `D:\Signal-Server\deploy\DESIGN-
 
 | 编号 | 目标 | 优先级 |
 |---|---|---|
-| G1 | 真机完成注册、PIN、预密钥同步与消息收发 | P0 |
+| G1 | 真机完成注册、PIN、联系人发现、Storage/Sticker、预密钥同步与消息收发 | P0 |
 | G2 | 保留原生 gRPC + h2 RFC 8441 Extended CONNECT，不降级为旧版 REST-over-WebSocket | P0 |
 | G3 | 仅影响 staging 构建，生产配置不变 | P0 |
 
@@ -28,17 +28,17 @@ Signal 服务端架构与协议/能力缺口见 `D:\Signal-Server\deploy\DESIGN-
 
 ### 1.3 客户端依赖的服务端交付契约
 
-由服务端三份设计文档落实并验收（网络见 `DESIGN-network.md`，协议见 `DESIGN-signal-architecture.md`，证书/部署见 `DESIGN-selfhost-deployment.md`）：
+由服务端三份设计文档落实并验收（Phase 6 本地兼容服务待实施；网络见 `DESIGN-network.md`，协议见 `DESIGN-signal-architecture.md`，证书/部署见 `DESIGN-selfhost-deployment.md`）：
 
 - `grpc.signal.memorylong.com`：精确 AAAA（DNS only），`443` 端口全程 L4/TCP 透传至 signal-server 终止 TLS；证书 SAN 包含该域名，证书链锚定本地 `MemoryLong Local Root CA`（与第 3 节内嵌根证书槽位补丁一致）；支持 TLS 1.3、ALPN `h2`、RFC 8441 Extended CONNECT（`:method CONNECT`、`:protocol websocket`、`:path /v1/websocket/`）。
-- `signal.memorylong.com`：继续提供 HTTPS REST、CDN、Storage、CDSI、SVR2、SVRB 入口；本地服务当前未实现 CDSI 查询、SVR2 enclave、Storage、Sticker CDN（见 GAP-A2、GAP-A4）。
+- `signal.memorylong.com`：继续提供 HTTPS REST、伴生入口与本地非 enclave 兼容服务；客户端 PIN 走 `/v1/local-svr2/{mrEnclave}`（原始 `SVR2.proto` WebSocket），联系人发现走 `/v1/local-directory/lookup` HTTP API，Storage/Sticker/附件走官方 Storage API、Silo CDN 与 tus 入口（详见 `DESIGN-selfhost-deployment.md` 3.3）。本地兼容服务明确放弃 SGX/DCAP、Intel 认证与远程证明，仅限本地联调，不用于生产。
 - 中间不得经过 Cloudflare 橙云、nginx `grpc_pass` 或任何终止 HTTP/2 的 L7 代理，否则 `:protocol` 伪头会丢失。
 
 ---
 
 ## 2. 客户端侧联调改动
 
-以下改动仅针对 staging 构建配置，生产配置未改动：
+以下改动仅针对 staging 构建配置，生产配置未改动。除标注“Phase 6 待实施/待验证”的客户端改造外，其余为当前工作区已落地的改动：
 
 - `app/build.gradle.kts`
   - staging 的 `SIGNAL_URL`、`STORAGE_URL`、`SIGNAL_CDN*`、`SIGNAL_CDSI_URL`、`SIGNAL_SVR2_URL` 指向 `https://signal.memorylong.com`（CDN 路径为 `/signal-cdn`）。
@@ -49,7 +49,7 @@ Signal 服务端架构与协议/能力缺口见 `D:\Signal-Server\deploy\DESIGN-
 - `SignalServiceNetworkAccess.kt`
   - 当 `USE_SELF_HOSTED_SERVER` 为 true 时，使用系统 DNS + `1.1.1.1` 回退解析域名，禁用 Signal 官方静态 IP 回退，并固定使用非审查直连配置。
 - `SignalServiceTrustStore.java`、`TrustStore.java`、`BlacklistingTrustManager.java`
-  - 仅当 `USE_SELF_HOSTED_SERVER` 为 true 时，在原有 bundled BKS 信任库之外额外信任 Android 系统 CA 证书库，用于校验 `signal.memorylong.com` 现有 Cloudflare 公网证书（REST/CDSI/SVR2/SVRB 路径）；原生 gRPC 的信任由第 3 节 `libsignal` 根证书补丁负责。
+  - 仅当 `USE_SELF_HOSTED_SERVER` 为 true 时，在原有 bundled BKS 信任库之外额外信任 Android 系统 CA 证书库，用于校验 `signal.memorylong.com` 现有 Cloudflare 公网证书（REST、本地 SVR2/目录服务与 Storage/CDN/tus 路径）；原生 gRPC 的信任由第 3 节 `libsignal` 根证书补丁负责。
   - 其它构建保持默认行为，只信任 bundled BKS。
 - `app/src/main/java/org/thoughtcrime/securesms/gcm/FcmUtil.java`
   - 无 Google Play 服务的本地真机可能卡在 `FirebaseMessaging.getToken()`；检测到 Play 服务缺失（`PlayServicesUtil.PlayServicesStatus.MISSING`）时直接返回空 token，不再等待 FCM。该改动当前仍在工作区，重新构建 arm64 APK 后生效。
@@ -58,6 +58,16 @@ Signal 服务端架构与协议/能力缺口见 `D:\Signal-Server\deploy\DESIGN-
   - 其它构建（生产变体）仍从标准仓库解析原始 AAR。
 - `gradle/verification-metadata.xml`
   - 在原始依赖校验哈希之外，通过 `<also-trust>` 额外信任项目内补丁 AAR 和补丁 `.module` 的 SHA-256；不关闭依赖校验。
+- （Phase 6 待实施）`lib/libsignal-service/src/main/java/org/whispersystems/signalservice/api/svr/Svr2Socket.kt`
+  - `makeRequest()` 改为连接 `wss://signal.memorylong.com/v1/local-svr2/{mrEnclave}`（仍使用 `/v2/svr/auth` 凭证）；WebSocket 打开后直接发送 `clientRequest.encode().toByteString()`，收到二进制帧后直接按 `Svr2Response.ADAPTER.decode(...)` 解析并关闭连接。
+  - 删除对 `Svr2Client`、Noise 握手与 attestation 异常的依赖；`mrEnclave` 仅作为本地路径标识，不再用于校验。
+  - 保留 `SecureValueRecoveryV2.kt` 中 PIN 加密与 MasterKey 恢复逻辑，PIN 仍由客户端加密后再发送。
+- （Phase 6 待实施）`lib/libsignal-service/src/main/java/org/whispersystems/signalservice/api/cds/CdsiV2Service.java`、`lib/network/src/main/java/org/signal/network/api/CdsApi.kt`
+  - 不再调用原生 `Network.cdsiLookup`；沿用 `/v2/directory/auth` 获取用户名/密码后，以 OkHttp（由网络配置/系统 CA 信任库注入）向 `https://signal.memorylong.com/v1/local-directory/lookup` 发送 JSON 查询（服务端协议见部署设计 3.3.3）。
+  - 将 `CdsiV2Service.Request` 的 `previousE164s`/`newE164s`/`serviceIds`/`token` 序列化到本地请求，解析 `results` 的 `e164 → {aci,pni}` 与响应 token，填充现有 `CdsiV2Service.Response` 并调用 `tokenSaver`；`ContactDiscoveryRefreshV2.kt` 保持不变。
+- （Phase 6 待验证）Storage / CDN 客户端协议
+  - staging 路径已配置为 `STORAGE_URL=https://signal.memorylong.com`、`SIGNAL_CDN_URL/CDN2/CDN3=https://signal.memorylong.com/signal-cdn`、`SIGNAL_SVR2_URL=https://signal.memorylong.com`；`StorageServiceApi.kt` / `PushServiceSocket.java` 继续使用官方 `/v1/storage/*` 与 `/ping` 路径，无需改为私有接口（服务端路由见部署设计 3.3.4）。
+  - 客户端需确认附件/Sticker 上传使用 signal-server 返回的公网 CDN 地址与 `tus` 上传地址，且上传大小上限与服务端配置一致；Storage 相关请求继续走系统 CA 信任链。
 
 客户端使用原生 gRPC 路径，不使用旧版 REST-over-WebSocket 传输，也没有降级开关。
 
@@ -76,7 +86,9 @@ Signal 服务端架构与协议/能力缺口见 `D:\Signal-Server\deploy\DESIGN-
 
 > AAR 还内嵌 Ed25519 根槽位（494 字节），无法容纳 889 字节的本地根；该槽位不参与本地 CA 链验证，保留原值不影响本地连接，但仅限本地测试构建使用。
 
-> 注意：`cdsi.staging.signal.org` 被改写到 `signal.memorylong.com` 后，原生 libsignal 的 CDSI 连接只信任内嵌的 `MemoryLong Local Root CA`，而该域名经 Cloudflare 公网证书终止，TLS 校验会失败（`X509 error code: 20`）。原生 CDSI 还是到 SGX enclave 的证明连接（`org.signal.cdsi.rs`、`expected mrenclave`、Intel DCAP）；本地 Signal-Server 只有 `/v2/directory/auth`，没有 CDSI 查询/enclave 服务，因此仅修证书只能消除 TLS 报错，仍无法完成查询。当前按手机号搜索/添加成员不可用（见 GAP-A4）。
+> 说明：本地部署按 `DESIGN-selfhost-deployment.md` 3.3 放弃 SGX/DCAP、Intel 证明与 `MRENCLAVE` 校验。Phase 6 客户端改造完成后，`CdsiV2Service`/`Svr2Socket` 将不再调用原生 `cdsi.*`/`svr2.*` 证明路径；AAR 中的 `cdsi/svr2` 域名映射仅作防回退保留，不参与本地验收。原生 libsignal 的 gRPC 域名映射与本地根证书槽位仍按本节保留，用于 `grpc.signal.memorylong.com` 信任。
+>
+> 历史排障记录：原生 CDSI 经 Cloudflare 会报 `X509 error code: 20`，原生 CDSI/SVR2 强制 SGX attestation 与 `MRENCLAVE`；改走本地兼容服务后不再是阻塞项。
 
 Rust 字符串切片和证书切片的长度存放在 `.data.rel.ro` 中，脚本会同时解析 Android APS2 压缩重定位以及标准 `SHT_RELA`/`SHT_REL` 重定位（32/64 位 ELF），找到所有指向被替换对象的引用并同步更新长度字段。脚本处理所有 ABI 的两个 `.so`，且每次都从原始 AAR 备份重新生成，可重复执行。
 
@@ -149,25 +161,28 @@ Windows 上也可用 `gradlew.bat`。真机直接访问公网域名，无需 hos
 3. 检查日志确认使用 `grpc.signal.memorylong.com` 和 gRPC/HTTP2，成功建立 `/v1/websocket/`，没有回退到官方域名或旧版传输。
 4. 完成以下流程：
    - 手机号注册与验证码
-   - PIN / SVR2
+   - PIN 创建、重启后恢复、错误 PIN 剩余次数验证
    - 账号属性同步
-   - 预密钥同步
-   - 双端消息收发
-5. 重启光猫/宿主机后验证服务在合理时间内恢复。
+   - 手机号联系人发现与按手机号添加成员
+   - 预密钥同步与双端消息收发
+   - Storage manifest 同步、Sticker 与附件上传下载
+5. 重启光猫/宿主机后验证服务与客户端状态在合理时间内恢复。
 
-2026-12-20 验证结果（Honor 真机 Android/31，APK 使用 patched libsignal 0.109.2）：
+2026-12-20 历史验证结果（降级模式，Honor 真机 Android/31，APK 使用 patched libsignal 0.109.2）：
 
 - 已通过 `grpc.signal.memorylong.com` 完成注册、验证码、资料上传与账号属性同步；服务端日志记录 `CONNECT /v1/websocket/ HTTP/2.0 200` 与每 30s keepalive。
-- PIN 创建因本地服务缺少 SVR2 enclave 失败，已在客户端右上角 3-dot 菜单选择 **Disable PIN** 跳过后完成注册；`/v1/storage/manifest*`、`/v1/storage?...` 与 sticker 清单返回 404，属本地服务未实现。
+- 当时 PIN 创建因本地服务缺少 SVR2 enclave 失败，使用 **Disable PIN** 跳过后完成注册；`/v1/storage/manifest*`、`/v1/storage?...` 与 sticker 清单返回 404，属当时本地服务未实现。该历史结果不满足当前全功能目标。
 - 真机切蜂窝数据期间，服务端日志观察到中国移动 IPv6 REST 请求（源 `2409:895b:...`）与 gRPC WebSocket keepalive，公网 IPv6 入口链路可用。
 - 单手机可用 **Note to Self（中文界面“备忘录”）** 做本地发送/显示冒烟验证；但当前单设备实现会跳过主发送（仅多设备时发送 sync，见 `IndividualSendJobV2.sendPrimaryMessage`），消息不经过服务端，不能替代服务端收发验收。双账号 PreKey 会话与服务端投递仍需第二台真机/第二个账号。
 
-完整消息收发（Note to Self 或双端）与关闭 Wi-Fi 的移动数据全流程验收待补做。
+当前待补做：服务端 Phase 6 本地兼容服务落地后，按上述 1–5 步完成 PIN、联系人发现、Storage/Sticker、双端消息与关闭 Wi-Fi 移动数据全流程验收。
 
 ### 4.2 排查要点
 
 - 仅看到 Chrome 的 `ERR_CERT_AUTHORITY_INVALID` 只能说明流量到达了某个 TLS 终止点，不能证明证书、ALPN、Extended CONNECT 或服务端路由正确；以客户端日志和实际业务请求为准。
 - 连接失败先按 `D:\Signal-Server\deploy\DESIGN-selfhost-deployment.md` Phase 0、5.1、6.2 与 `DESIGN-network.md` 7.2 确认公网 IPv6、TLS/ALPN、证书 SAN 与 Extended CONNECT，再回到客户端核对 patched AAR 是否生效。
+- PIN 失败时确认请求走 `/v1/local-svr2/{mrEnclave}` 原始 protobuf，且日志中不再出现 `Svr2Client`/SGX attestation/`EnclaveNotFound`；联系人发现失败时确认调用 `/v1/local-directory/lookup`，且没有回退到原生 `Network.cdsiLookup` / `expected mrenclave`。
+- Storage/Sticker 失败时核对 `STORAGE_URL`、`SIGNAL_CDN_URL`、`tus` 地址与服务端 3.3.4 路由一致；确认 `/v1/storage/auth` 仍由 signal-server 返回。
 - 确认日志中没有出现官方 staging 域名（`grpc.chat.staging.signal.org`、`cdsi.staging.signal.org` 等）。
 
 ---
@@ -177,7 +192,8 @@ Windows 上也可用 `gradlew.bat`。真机直接访问公网域名，无需 hos
 | 编号 | 事项 | 当前状态 / 处理要求 |
 |---|---|---|
 | GAP-A1 | 模拟器 IPv4/代理路径 gRPC 不可用 | 2026-12-20 实测 Pixel_10 Android 16（x86_64 Play Store 镜像）：模拟器无全局 IPv6，仅 IPv4；经宿主机代理/fake-IP 路径时 REST 注册可成功，但 libsignal gRPC WebSocket 返回 `HTTP error: 400 Bad Request`，signal-server 未收到该模拟器的 `CONNECT /v1/websocket/`，资料上传也未完成。模拟器仅用于界面调试，不能作为第二设备参与消息验收；按 §1.2 不引入 hosts/adb reverse 等测试旁路。 |
-| GAP-A2 | 完整业务流程回归 | 2026-12-20 已验证：真机注册、验证码、资料上传、账号属性、gRPC WebSocket（CONNECT 200 + keepalive）与伴生入口 REST 均通；PIN/SVR2 因本地服务缺少 enclave 失败后跳过，Storage/sticker 404 属本地服务未实现；双端消息收发、PreKey 会话与移动数据完整业务闭环仍待做。 |
+| GAP-A2 | 完整业务流程回归 | 2026-12-20 历史降级模式已验证：真机注册、验证码、资料上传、账号属性、gRPC WebSocket（CONNECT 200 + keepalive）与伴生入口 REST；当时 PIN 使用 Disable PIN 跳过、Storage/sticker 404 属未实现。当前目标按服务端 Phase 6 落地本地非 enclave 兼容服务后，补做 PIN、联系人发现、Storage/Sticker、双端消息、PreKey 会话与移动数据完整闭环。 |
 | GAP-A3 | 单机验收限制与无 GMS FCM 跳过处理 | 单手机可用 Note to Self（中文界面“备忘录”）验证本地消息显示，但单设备路径不经过服务端（`IndividualSendJobV2.sendPrimaryMessage` 对 self 跳过主发送，仅多设备时发 sync），无法验证双账号会话与服务端投递；无 GMS 真机需要 `FcmUtil` 在 Play 服务缺失时跳过 `getToken()`，当前工作区已修改但尚未打入 arm64 APK（后台 Gradle 构建因 daemon 停止失败）。 |
-| GAP-A4 | CDSI 按手机号搜索/添加成员不可用 | 真机日志：`RecipientRepository: Need to lookup up E164:<...> with CDSI` → `libsignal: [cdsi 0 V6] TLS failed ... boring X509 error code: 20 unable to get local issuer certificate`。原因：patched libsignal 将 `cdsi.staging.signal.org` 映射到 `signal.memorylong.com`，原生 CDSI 连接只信任内嵌 `MemoryLong Local Root CA`，而该域名是 Cloudflare 公网 CA 证书；且原生 CDSI 是到 SGX enclave 的证明连接（`org.signal.cdsi.rs`、`expected mrenclave`、Intel DCAP）。CDSI 为与 Signal-Server 平行的独立服务，上游仓库 `signalapp/ContactDiscoveryService-Icelake`（Java host + C SGX enclave；旧 `ContactDiscoveryService` 已归档），本地 Signal-Server 仅有 `/v2/directory/auth`，未部署 CDSI。影响：所有按手机号搜索/添加成员（含一对一按手机号发起聊天、联系人发现）都会持续转圈失败；Note to Self 与已有会话不受影响。临时处理：跳过按手机号查找；仅修证书只能消除 TLS error 20，后端仍需实现/部署 CDSI enclave 服务（需 SGX/DCAP、匹配客户端预期 `mrenclave`、目录快照与凭证共享密钥对齐）。另：若以后拆独立直连域名，`cdsi.staging.signal.org` 槽位仅 24 字节，`cdsi.signal.memorylong.com`（26 字节）超出原地替换上限，需用短域名或改造补丁。原理见 `D:\Signal-Server\deploy\DESIGN-signal-architecture.md` 7；当前决定**跳过 CDSI**。 |
-| GAP-A5 | SVR2/PIN 不可用（自建无 SGX/DCAP 环境） | 真机确认 PIN 时 `Svr2Socket` 连接 `https://signal.memorylong.com/v1/0ff2d7d4...` 返回 404，服务端日志显示 `/v2/svr/auth WS 200` 后 `/v1/{mrEnclave} HTTP/1.1 404`，客户端映射为 `EnclaveNotFound` 并提示“连接服务时遇到问题”。SVR2 enclave 需要支持 SGX/DCAP 的 CPU 与运行环境，并接入 Intel 远程证明链；当前自建宿主机环境不具备，且官方 SVR2 enclave 的 `MRENCLAVE` 与本地构建无法直接匹配。结论：自建部署暂不实现 PIN/SVR2，注册时通过右上角“停用 PIN”（Disable PIN）跳过；注册锁、PIN 备份/恢复等依赖 SVR2 的能力不纳入本次验收。 |
+| GAP-A4 | 联系人发现改走本地目录服务（待实施） | 历史原生 CDSI 因 `X509 error code: 20` 与强制 SGX/`MRENCLAVE` 无法使用；已决定按服务端 3.3.3 与本文 §2 改走 `/v1/local-directory/lookup`，不再要求 SGX/DCAP 或 Intel 认证。验收：按手机号搜索/添加成员成功、未注册号码无结果。上游证明原理见 `DESIGN-signal-architecture.md` 7。 |
+| GAP-A5 | SVR2/PIN 改走本地非 enclave 服务（待实施） | 历史 `Svr2Socket` 连 `/v1/{mrEnclave}` 返回 404 并映射 `EnclaveNotFound`，只能 Disable PIN。已决定按服务端 3.3.2 与本文 §2 改走 `/v1/local-svr2/{mrEnclave}`，保留客户端 PIN 加密。验收：创建 PIN、重启恢复、错误 PIN 剩余次数；Disable PIN 仅作回退不作验收目标。 |
+| GAP-A6 | Storage / Sticker / 附件适配验证（待实施） | 历史 Storage/sticker 返回 404 属服务端未实现。按服务端 3.3.4 部署 `storage-service` + Bigtable emulator + Silo + `tusd` 后，客户端保持官方 `/v1/storage/*`、`/ping` 与 `/signal-cdn` 路径。验收：manifest 读写/版本、Sticker、附件上传下载与 `tus` 上传；确认 `STORAGE_URL`、`SIGNAL_CDN_URL*` 与返回的上传地址一致。 |
